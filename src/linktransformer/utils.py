@@ -346,10 +346,11 @@ def predict_rows_with_openai(
 
     preds = []
 
-    # create client
+    # create client (retries are handled by the loop below, so disable the SDK's own retries)
     client = openai.OpenAI(
         api_key=openai_key,
-        timeout=openai_params["request_timeout"] if "request_timeout" in openai_params else 10
+        timeout=openai_params["request_timeout"] if "request_timeout" in openai_params else 10,
+        max_retries=0,
     )
 
     # get results from api
@@ -364,6 +365,20 @@ def predict_rows_with_openai(
                 preds.append(r)
                 break
             except Exception as e:  # handles RateLimit or Timeout Error
+                status_code = getattr(e, "status_code", None)
+                # Client errors other than a timeout (408) or rate limit (429) are permanent:
+                # retrying the same request cannot succeed, so surface the provider error at once.
+                is_permanent = (
+                    isinstance(status_code, int)
+                    and 400 <= status_code < 500
+                    and status_code not in (408, 429)
+                )
+                if is_permanent:
+                    raise
+                if num_retry == max_retries - 1:
+                    # Last attempt failed: re-raise the provider error instead of sleeping
+                    # again or moving on to the next row without a prediction.
+                    raise
                 tqdm.write(
                     f"Encountered error: {repr(e)}. Will retry after sleeping for {ratelimit_sleep_time * (2 ** num_retry)} seconds (attempt {num_retry + 1}/{max_retries})")
                 time.sleep(ratelimit_sleep_time * (2 ** num_retry))
